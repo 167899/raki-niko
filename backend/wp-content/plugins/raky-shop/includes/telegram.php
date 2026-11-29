@@ -58,7 +58,8 @@ function raky_tg_api(string $method, array $params = [], ?string $token = null) 
 		return new WP_Error('raky_tg_token', 'Не задано токен бота.');
 	}
 	$response = wp_remote_post(RAKY_TG_API . $token . '/' . $method, [
-		'timeout' => 8,
+		// Надсилання замовлення чекаємо довше: Telegram інколи відповідає повільно, а повідомлення вже в чаті.
+		'timeout' => $method === 'sendMessage' ? 20 : 8,
 		'headers' => ['Content-Type' => 'application/json'],
 		'body'    => wp_json_encode($params ?: new stdClass()),
 	]);
@@ -132,7 +133,7 @@ function raky_tg_order_text(WC_Order $order): string {
 	$ready   = (string) $order->get_meta('_raky_ready_at');
 	$date    = $ready === '' ? false : DateTimeImmutable::createFromFormat('Y-m-d H:i', $ready, wp_timezone());
 	$lines   = [];
-	$lines[] = sprintf('%s <b>Замовлення №%d · %s</b>', $icon, $order->get_id(), raky_tg_money((float) $order->get_total()));
+	$lines[] = sprintf('%s <b>Замовлення №%d</b>', $icon, $order->get_id());
 	$lines[] = 'Статус: <b>' . raky_tg_escape(wc_get_order_status_name($status)) . '</b>';
 	$lines[] = '';
 	$lines[] = '👤 ' . raky_tg_escape(trim($order->get_billing_first_name() . ', ' . $order->get_billing_phone(), ', '));
@@ -141,12 +142,15 @@ function raky_tg_order_text(WC_Order $order): string {
 	$lines[] = '💳 ' . raky_tg_escape($order->get_payment_method_title());
 	$lines[] = '';
 	$addons  = raky_order_addons($order);
+	$number  = 0;
+	// Позиції пронумеровані й відокремлені порожнім рядком, щоб збирати замовлення було легше.
 	foreach ($order->get_items() as $item) {
 		$product = $item->get_product();
 		$unit    = $product ? raky_product_unit($product) : 'pcs';
 		$flavor  = (string) $item->get_meta('Смак');
 		$lines[] = sprintf(
-			'• %s%s — %s, %s',
+			'%d. %s%s — %s, %s',
+			++$number,
 			raky_tg_escape($item->get_name()),
 			$flavor !== '' ? ', ' . raky_tg_escape(mb_strtolower($flavor)) : '',
 			raky_quantity_label((float) $item->get_quantity(), $unit),
@@ -167,6 +171,13 @@ function raky_tg_order_text(WC_Order $order): string {
 		if ($extras) {
 			$lines[] = '   = разом із додатковим: ' . raky_tg_money((float) $item->get_total() + array_sum(array_column($extras, 'total')));
 		}
+		$lines[] = '';
+	}
+	// Збори, додані менеджером в адмінці без прив'язки до товару, — теж частина складу.
+	foreach ($order->get_fees() as $fee) {
+		if (! (int) $fee->get_meta('_raky_for_item')) {
+			$lines[] = sprintf('+ %s — %s', raky_tg_escape($fee->get_name()), (float) $fee->get_total() > 0 ? raky_tg_money((float) $fee->get_total()) : 'безкоштовно');
+		}
 	}
 	foreach ($order->get_coupon_codes() as $code) {
 		$lines[] = '🏷 Промокод ' . raky_tg_escape(strtoupper($code));
@@ -174,10 +185,13 @@ function raky_tg_order_text(WC_Order $order): string {
 	if ((float) $order->get_discount_total() > 0) {
 		$lines[] = 'Знижка: −' . raky_tg_money((float) $order->get_discount_total());
 	}
+	$known = $order->get_meta('_raky_zone_id') !== '' || (float) $order->get_shipping_total() > 0;
 	if (! $pickup) {
-		$known   = $order->get_meta('_raky_zone_id') !== '' || (float) $order->get_shipping_total() > 0;
 		$lines[] = 'Доставка: ' . ($known ? raky_tg_money((float) $order->get_shipping_total()) : 'вартість уточніть в адмінці');
 	}
+	// Підсумок окремим рядком, а не в заголовку: так зрозуміло, що це сума до оплати.
+	// Поки вартість доставки невідома, сума без неї — так і пишемо, щоб не ввести в оману.
+	$lines[] = ($pickup || $known ? '💰 Разом до сплати: <b>' : '💰 Разом до сплати без урахування доставки: <b>') . raky_tg_money((float) $order->get_total()) . '</b>';
 	if ($order->get_customer_note() !== '') {
 		$lines[] = '💬 ' . raky_tg_escape($order->get_customer_note());
 	}
@@ -195,7 +209,8 @@ function raky_tg_order_text(WC_Order $order): string {
 		$lines[] = '';
 		$lines[] = '<i>' . raky_tg_escape($last) . '</i>';
 	}
-	return implode("\n", $lines);
+	// Без подвійних і кінцевих порожніх рядків.
+	return trim(preg_replace("/\n{3,}/", "\n\n", implode("\n", $lines)));
 }
 
 /** Кнопки повідомлення. $confirm_cancel — друге питання перед скасуванням. */
@@ -296,9 +311,21 @@ function raky_tg_handle_update(array $update): void {
 		$answer(raky_tg_news_button($query, $parts));
 		return;
 	}
-	$order = wc_get_order((int) ($parts[1] ?? 0));
-	if (! $order || (int) $order->get_meta('_raky_tg_message') !== (int) ($query['message']['message_id'] ?? 0)) {
+	$order      = wc_get_order((int) ($parts[1] ?? 0));
+	$message_id = (int) ($query['message']['message_id'] ?? 0);
+	// Повідомлення дійшло в чат, але відповідь Telegram запізнилася, і номер повідомлення не зберігся.
+	// Кнопку натиснули в підключеному чаті, тож це повідомлення саме цього замовлення: запам'ятовуємо його.
+	if ($order && $message_id && ! $order->get_meta('_raky_tg_message')) {
+		$order->update_meta_data('_raky_tg_chat', $chat);
+		$order->update_meta_data('_raky_tg_message', (string) $message_id);
+		$order->save_meta_data();
+	}
+	if (! $order) {
 		$answer('Замовлення не знайдено.');
+		return;
+	}
+	if ((int) $order->get_meta('_raky_tg_message') !== $message_id) {
+		$answer('Це старе повідомлення. Змініть статус у новішому повідомленні або в адмінці.');
 		return;
 	}
 	$who = trim(($query['from']['first_name'] ?? '') . ' ' . ($query['from']['last_name'] ?? '')) ?: 'Менеджер';
