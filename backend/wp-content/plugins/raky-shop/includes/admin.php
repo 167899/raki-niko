@@ -49,18 +49,101 @@ add_action('post_submitbox_misc_actions', static function (WP_Post $post) {
 	$product = wc_get_product($post->ID);
 	printf(
 		'<div class="misc-pub-section"><label><input type="checkbox" name="raky_hidden" value="1"%s> <strong>Зняти з продажу</strong></label>'
-		. '<p class="description" style="margin:4px 0 0">Товар зникне із застосунку, але не видалиться. Зніміть позначку, щоб повернути його.</p></div>',
-		checked($product && raky_product_hidden($product), true, false)
+		. '<p class="description" style="margin:4px 0 0">Товар зникне із сайту й застосунку, але не видалиться. Зніміть позначку, щоб повернути його.</p>',
+		checked($product && raky_product_hidden_own($product), true, false)
 	);
+	$category = $product ? raky_product_hidden_category($product) : 0;
+	if ($category) {
+		printf(
+			'<p class="description" style="margin:4px 0 0;color:#b32d2e">Зараз товар не продається: категорію «%s» знято з продажу.</p>',
+			esc_html(get_term($category, 'product_cat')->name ?? '')
+		);
+	}
+	echo '</div>';
 });
 
 // Позначка в списку товарів: «Назва — Знято з продажу».
 add_filter('display_post_states', static function (array $states, WP_Post $post): array {
-	if ($post->post_type === 'product' && ($product = wc_get_product($post)) && raky_product_hidden($product)) {
-		$states['raky_hidden'] = 'Знято з продажу';
+	if ($post->post_type === 'product' && ($product = wc_get_product($post))) {
+		if (raky_product_hidden_own($product)) {
+			$states['raky_hidden'] = 'Знято з продажу';
+		} elseif (raky_product_hidden_category($product)) {
+			$states['raky_hidden'] = 'Категорію знято з продажу';
+		}
 	}
 	return $states;
 }, 10, 2);
+
+/* ---------- «Зняти з продажу» для цілої категорії ---------- */
+
+// Галочка на сторінці редагування категорії.
+add_action('product_cat_edit_form_fields', static function (WP_Term $term) {
+	?>
+	<tr class="form-field">
+		<th scope="row">Продаж</th>
+		<td>
+			<input type="hidden" name="raky_category_form" value="1">
+			<label><input type="checkbox" name="raky_category_hidden" value="1" <?php checked(raky_category_hidden($term->term_id)); ?>> <strong>Зняти з продажу</strong></label>
+			<p class="description">Категорія з усіма товарами й підкатегоріями зникне із сайту й застосунку. Нічого не видаляється: зніміть позначку, і все повернеться як було.</p>
+		</td>
+	</tr>
+	<?php
+});
+
+// Зберігаємо лише з повної форми: швидке редагування в списку цього поля не має.
+add_action('edited_product_cat', static function (int $term_id) {
+	if (empty($_POST['raky_category_form']) || ! current_user_can('manage_product_terms')) {
+		return;
+	}
+	update_term_meta($term_id, RAKY_TERM_HIDDEN, empty($_POST['raky_category_hidden']) ? 'no' : 'yes');
+});
+
+// Стовпець «Продаж» у списку категорій: стан і кнопка, що перемикає його одним натисканням.
+add_filter('manage_edit-product_cat_columns', static function (array $columns): array {
+	$columns['raky_sale'] = 'Продаж';
+	return $columns;
+}, 20);
+
+add_action('admin_head-edit-tags.php', static function () {
+	if (($_GET['taxonomy'] ?? '') === 'product_cat') {
+		echo '<style>.column-raky_sale { width: 160px; } .column-raky_sale .button { white-space: nowrap; }</style>';
+	}
+});
+
+add_filter('manage_product_cat_custom_column', static function ($output, string $column, int $term_id) {
+	if ($column !== 'raky_sale' || $term_id === raky_default_category()) {
+		return $output;
+	}
+	$hidden = raky_category_hidden($term_id);
+	$parent = 0;
+	foreach (get_ancestors($term_id, 'product_cat', 'taxonomy') as $ancestor) {
+		if (raky_category_hidden((int) $ancestor)) {
+			$parent = (int) $ancestor;
+			break;
+		}
+	}
+	$url = wp_nonce_url(admin_url('admin-post.php?action=raky_toggle_category&term_id=' . $term_id), 'raky_toggle_category_' . $term_id);
+	if ($hidden) {
+		$state = '<span style="color:#b32d2e">Знято з продажу</span>';
+	} elseif ($parent) {
+		$state = '<span style="color:#b32d2e">Знято разом із «' . esc_html(get_term($parent, 'product_cat')->name) . '»</span>';
+	} else {
+		$state = '<span style="color:#008a20">У продажу</span>';
+	}
+	return $state . '<br><a class="button button-small" style="margin-top:4px" href="' . esc_url($url) . '">' . ($hidden ? 'Повернути в продаж' : 'Зняти з продажу') . '</a>';
+}, 10, 3);
+
+add_action('admin_post_raky_toggle_category', static function () {
+	$term_id = absint($_GET['term_id'] ?? 0);
+	check_admin_referer('raky_toggle_category_' . $term_id);
+	if (! current_user_can('manage_product_terms') || ! term_exists($term_id, 'product_cat')) {
+		wp_die('Недостатньо прав.');
+	}
+	update_term_meta($term_id, RAKY_TERM_HIDDEN, raky_category_hidden($term_id) ? 'no' : 'yes');
+	do_action('litespeed_purge_all'); // сторінки сайту в кеші — щоб зміна була видна одразу
+	wp_safe_redirect(wp_get_referer() ?: admin_url('edit-tags.php?taxonomy=product_cat&post_type=product'));
+	exit;
+});
 
 /**
  * Позиції Skyservice товару: основна дає ціну й наявність, додаткові (рецепт) лише додають ціну.

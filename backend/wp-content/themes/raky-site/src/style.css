@@ -1571,9 +1571,16 @@ fieldset.panel > .panel__title + * {
   color: var(--ink);
 }
 
+/* Новина — окрема картка в рамці, як замовлення в «Мої замовлення». */
 .news {
-  padding: 12px 0;
-  border-bottom: 1px solid var(--line);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 12px;
+  margin: 12px 0 8px;
+}
+
+.news p {
+  margin: 0;
 }
 
 .news__title {
@@ -2427,6 +2434,7 @@ fieldset.panel > .panel__title + * {
 .promo,
 .box,
 .order,
+.news,
 .tg-wait {
   background: var(--glass, transparent);
   -webkit-backdrop-filter: var(--glass-blur, none);

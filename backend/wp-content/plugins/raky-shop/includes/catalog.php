@@ -11,9 +11,40 @@ function raky_product_unit(WC_Product $product): string {
 	return isset(raky_units()[$unit]) ? $unit : 'pcs';
 }
 
-/** Знятий з продажу товар лишається в адмінці, але застосунок його не показує й не продає. */
+/** Позначка «Зняти з продажу» на категорії: term meta 'yes'. */
+const RAKY_TERM_HIDDEN = '_raky_hidden';
+
+/**
+ * Знятий з продажу товар лишається в адмінці, але сайт і застосунок його не показують і не продають.
+ * Знятий сам або разом із категорією (див. raky_product_hidden_category).
+ */
 function raky_product_hidden(WC_Product $product): bool {
+	return raky_product_hidden_own($product) || raky_product_hidden_category($product) > 0;
+}
+
+/** Лише власна позначка товару — та, що в блоці «Опублікувати». */
+function raky_product_hidden_own(WC_Product $product): bool {
 	return $product->get_meta(RAKY_META_HIDDEN) === 'yes';
+}
+
+function raky_category_hidden(int $term_id): bool {
+	return get_term_meta($term_id, RAKY_TERM_HIDDEN, true) === 'yes';
+}
+
+/**
+ * Категорія, через яку товар знято з продажу: його власна або будь-яка вище в дереві
+ * (зняли «Суші» — зникають і «Каліфорнія», і всі роли в ній). 0 — такої немає.
+ * Власні позначки товарів не змінюються, тож після повернення категорії все стає як було.
+ */
+function raky_product_hidden_category(WC_Product $product): int {
+	foreach ($product->get_category_ids() as $id) {
+		foreach (array_merge([(int) $id], get_ancestors((int) $id, 'product_cat', 'taxonomy')) as $term_id) {
+			if (raky_category_hidden((int) $term_id)) {
+				return (int) $term_id;
+			}
+		}
+	}
+	return 0;
 }
 
 /** Вагові одиниці: точну вагу й суму менеджер підтверджує перед оплатою. */
