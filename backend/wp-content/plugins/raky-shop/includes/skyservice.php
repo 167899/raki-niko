@@ -410,9 +410,75 @@ add_filter('cron_schedules', static function (array $schedules) {
 
 add_action(RAKY_SKY_CRON, static function () {
 	if (raky_sky_ready()) {
-		raky_sky_sync(false);
+		raky_sky_watch(! is_wp_error(raky_sky_sync(false)));
 	}
 });
+
+/*
+ * Щоб синхронізація не зупинялася непомітно.
+ * Розклад запускає серверний cron (crontab: php ~/wp-cli.phar cron event run --due-now щохвилини, у wp-config DISABLE_WP_CRON).
+ * У грудні 2026 він тижнями не працював: у середовищі cron команда wp брала не той PHP, і ціни не оновлювалися.
+ * 1. Запасний запуск: якщо синхронізація прострочена на 15 хвилин, будь-яке відвідування сайту запускає задачі WordPress.
+ * 2. Ціни не оновлювалися понад 40 хвилин — червоне попередження на всіх сторінках адмінки.
+ * 3. Синхронізація падає з помилкою (пароль, касу відключено) — повідомлення в чат менеджерів, не частіше раза на 6 годин.
+ */
+const RAKY_SKY_STALE = 40 * MINUTE_IN_SECONDS;
+
+function raky_sky_stale(): bool {
+	$at = (int) (((array) get_option('raky_last_sync', []))['at'] ?? 0);
+	return raky_sky_ready() && $at > 0 && time() - $at > RAKY_SKY_STALE;
+}
+
+add_action('shutdown', static function () {
+	if ((defined('WP_CLI') && WP_CLI) || wp_doing_cron() || ! raky_sky_ready()) {
+		return;
+	}
+	$next = wp_next_scheduled(RAKY_SKY_CRON);
+	if ($next && $next < time() - 15 * MINUTE_IN_SECONDS) {
+		spawn_cron();
+	}
+});
+
+add_action('admin_notices', static function () {
+	if (! current_user_can('manage_woocommerce') || ! raky_sky_stale()) {
+		return;
+	}
+	$last = (array) get_option('raky_last_sync', []);
+	printf(
+		'<div class="notice notice-error"><p><strong>Ціни з каси Skyservice не оновлюються</strong> з %s. %s<a href="%s">Перевірити підключення</a></p></div>',
+		esc_html(wp_date('d.m.Y H:i', (int) $last['at'])),
+		! empty($last['error']) ? esc_html('Причина: ' . $last['error']) . ' ' : '',
+		esc_url(admin_url('admin.php?page=raky-settings'))
+	);
+});
+
+function raky_sky_watch(bool $ok): void {
+	if (! function_exists('raky_tg_ready') || ! raky_tg_ready()) {
+		return;
+	}
+	$alerted = (int) get_option('raky_sky_alerted', 0);
+	$chat    = raky_tg_settings()['chat_id'];
+	if ($ok) {
+		if ($alerted) {
+			delete_option('raky_sky_alerted');
+			raky_tg_api('sendMessage', ['chat_id' => $chat, 'text' => '✅ Ціни з каси Skyservice знову оновлюються.']);
+		}
+		return;
+	}
+	if (! raky_sky_stale() || time() - $alerted < 6 * HOUR_IN_SECONDS) {
+		return;
+	}
+	update_option('raky_sky_alerted', time(), false);
+	$last = (array) get_option('raky_last_sync', []);
+	raky_tg_api('sendMessage', [
+		'chat_id' => $chat,
+		'text'    => sprintf(
+			"⚠️ Ціни з каси Skyservice не оновлюються з %s.\nПричина: %s\nПеревірте підключення в адмінці: WooCommerce → Застосунок → «Ціни зі Skyservice».",
+			wp_date('d.m.Y H:i', (int) $last['at']),
+			(string) ($last['error'] ?? '') ?: 'невідома'
+		),
+	]);
+}
 
 // Розклад вмикається, щойно Skyservice підключено, і вимикається разом із ним.
 add_action('init', static function () {
