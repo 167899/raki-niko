@@ -132,3 +132,134 @@ function raky_rest_delivery_quote(WP_REST_Request $request) {
 	$zone = raky_zone_for_address($address);
 	return $zone ? ['found' => true, 'fee' => (float) $zone['fee'], 'zone_name' => $zone['name']] : ['found' => false];
 }
+
+/*
+ * Зони доставки з карти Google My Maps (карта кур'єрської служби).
+ * Кожен багатокутник карти стає зоною, ціна береться з назви («Доставка 140 грн»), колір — зі стилю.
+ * Синхронізація ручна: кнопка на сторінці «Сайт» або wp raky sync-zones.
+ */
+const RAKY_ZONES_MAP = 'raky_zones_map'; // ['url' => …, 'synced_at' => timestamp]
+
+/** Ідентифікатор карти з посилання (…/maps/d/edit?mid=XXX…). */
+function raky_zones_map_id(string $url): ?string {
+	return preg_match('~google\.[a-z.]+/maps/d/.*[?&]mid=([\w-]+)~i', $url, $match) ? $match[1] : null;
+}
+
+/**
+ * Зони з KML. Порядок — від дешевшої, бо raky_find_zone бере першу зону, куди потрапила точка.
+ *
+ * @return array|WP_Error
+ */
+function raky_zones_from_kml(string $kml, array $previous = []) {
+	$dom = new DOMDocument();
+	if (! @$dom->loadXML($kml, LIBXML_NONET)) {
+		return new WP_Error('raky_kml', 'Не вдалося прочитати карту.');
+	}
+	$xpath = new DOMXPath($dom);
+	$xpath->registerNamespace('k', 'http://www.opengis.net/kml/2.2');
+	$outlet    = (string) ($previous[0]['outlet_id'] ?? '');
+	$min_order = (float) ($previous[0]['min_order'] ?? 0);
+	$zones     = [];
+	$no_price  = [];
+	foreach ($xpath->query('//k:Placemark') as $placemark) {
+		$rings = $xpath->query('.//k:Polygon/k:outerBoundaryIs/k:LinearRing/k:coordinates', $placemark);
+		if (! $rings->length) {
+			continue; // Мітки точок і лінії — не зони.
+		}
+		$name = trim((string) $xpath->evaluate('string(k:name)', $placemark));
+		if (! preg_match('/(\d+(?:[.,]\d+)?)\s*(?:грн|₴|uah)/iu', $name, $price) && ! preg_match('/(\d+(?:[.,]\d+)?)/u', $name, $price)) {
+			$no_price[] = $name === '' ? 'без назви' : $name;
+			continue;
+		}
+		$style = (string) $xpath->evaluate('string(k:styleUrl)', $placemark);
+		$color = preg_match('/poly-([0-9A-F]{6})/i', $style, $hex) ? '#' . strtoupper($hex[1]) : '#D92B20';
+		foreach ($rings as $ring) {
+			$polygon = [];
+			foreach (preg_split('/\s+/', trim($ring->textContent)) as $point) {
+				$parts = explode(',', $point);
+				if (count($parts) >= 2 && is_numeric($parts[0]) && is_numeric($parts[1])) {
+					$polygon[] = [round((float) $parts[1], 6), round((float) $parts[0], 6)];
+				}
+			}
+			if (count($polygon) > 1 && $polygon[0] === end($polygon)) {
+				array_pop($polygon); // KML повторює першу точку в кінці.
+			}
+			if (count($polygon) < 3) {
+				continue;
+			}
+			$zones[] = [
+				'id'        => 'z' . (count($zones) + 1),
+				'name'      => $name,
+				'outlet_id' => $outlet,
+				'fee'       => (float) str_replace(',', '.', $price[1]),
+				'min_order' => $min_order,
+				'color'     => $color,
+				'polygon'   => $polygon,
+			];
+		}
+	}
+	if ($no_price) {
+		return new WP_Error('raky_kml', sprintf('У назві зон немає ціни: %s. Допишіть ціну на карті, наприклад «Доставка 140 грн». Зони не змінено.', implode(', ', array_unique($no_price))));
+	}
+	if (! $zones) {
+		return new WP_Error('raky_kml', 'На карті немає жодної зони (багатокутника). Зони не змінено.');
+	}
+	usort($zones, static fn (array $a, array $b) => $a['fee'] <=> $b['fee']);
+	return $zones;
+}
+
+/** Коротко про зони: «35 зон, від 100 до 360 грн». */
+function raky_zones_summary(array $zones): string {
+	if (! $zones) {
+		return 'зон немає';
+	}
+	$count = count($zones);
+	$word  = $count % 10 === 1 && $count % 100 !== 11 ? 'зона' : (in_array($count % 10, [2, 3, 4], true) && ! in_array($count % 100, [12, 13, 14], true) ? 'зони' : 'зон');
+	$fees  = array_column($zones, 'fee');
+	return sprintf('%d %s, від %s до %s грн', $count, $word, wc_format_localized_decimal(min($fees)), wc_format_localized_decimal(max($fees)));
+}
+
+/**
+ * Завантажує карту й замінює зони доставки. Повертає текст для адмінки або WP_Error (тоді зони не змінено).
+ *
+ * @return string|WP_Error
+ */
+function raky_zones_sync(string $url) {
+	$id = raky_zones_map_id($url);
+	if (! $id) {
+		return new WP_Error('raky_kml', 'Це не схоже на посилання на карту Google My Maps (у ньому має бути mid=…).');
+	}
+	$response = wp_remote_get('https://www.google.com/maps/d/kml?forcekml=1&mid=' . rawurlencode($id), ['timeout' => 20]);
+	if (is_wp_error($response)) {
+		return new WP_Error('raky_kml', 'Google Maps не відповідає: ' . $response->get_error_message());
+	}
+	$body = (string) wp_remote_retrieve_body($response);
+	if (wp_remote_retrieve_response_code($response) !== 200 || strpos($body, '<kml') === false) {
+		return new WP_Error('raky_kml', 'Карту не вдалося завантажити. Перевірте посилання й те, що карта відкрита для всіх, у кого є посилання.');
+	}
+	$settings = (array) get_option('raky_settings', []);
+	$before   = (array) ($settings['zones'] ?? []);
+	$zones    = raky_zones_from_kml($body, $before);
+	if (is_wp_error($zones)) {
+		return $zones;
+	}
+	$settings['zones'] = $zones;
+	update_option('raky_settings', $settings);
+	update_option(RAKY_ZONES_MAP, ['url' => $url, 'synced_at' => time()], false);
+	do_action('litespeed_purge_all');
+	return sprintf('Зони оновлено з карти. Було: %s. Стало: %s.', raky_zones_summary($before), raky_zones_summary($zones));
+}
+
+if (defined('WP_CLI') && WP_CLI) {
+	/**
+	 * Оновлює зони доставки з карти Google My Maps.
+	 *
+	 * [--map=<url>]
+	 * : Посилання на карту. Без нього — збережене в адмінці.
+	 */
+	WP_CLI::add_command('raky sync-zones', static function (array $args, array $assoc) {
+		$url    = (string) ($assoc['map'] ?? (get_option(RAKY_ZONES_MAP)['url'] ?? ''));
+		$result = raky_zones_sync($url);
+		is_wp_error($result) ? WP_CLI::error($result->get_error_message()) : WP_CLI::success($result);
+	});
+}

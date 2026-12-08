@@ -250,6 +250,9 @@ function raky_site_settings_page(): void {
 		<?php settings_errors(); ?>
 		<p>Ці дані бачить лише сайт <a href="<?php echo esc_url(home_url('/')); ?>" target="_blank"><?php echo esc_html(wp_parse_url(home_url(), PHP_URL_HOST)); ?></a>. Товари, ціни, акції, банери й новини редагуються як і раніше — у «Товари», «Застосунок», «Банери», «Новини». Телефони, соцмережі, години роботи й текст «Про компанію» спільні із застосунком. Юридичні тексти застосунку задані окремо.</p>
 		<p>Після збереження сайт оновлюється протягом кількох хвилин.</p>
+		<?php if (function_exists('raky_render_zones_sync_box')) {
+			raky_render_zones_sync_box();
+		} ?>
 		<form method="post" action="options.php">
 			<?php settings_fields('raky_site'); ?>
 			<?php foreach (raky_site_fields() as $section => $fields) : ?>

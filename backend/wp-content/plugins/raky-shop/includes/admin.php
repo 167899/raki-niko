@@ -549,7 +549,7 @@ function raky_render_settings_page(): void {
 			<h2>Точки (JSON)</h2>
 			<textarea name="outlets" rows="12" class="large-text code"><?php echo esc_textarea(wp_json_encode($settings['outlets'], $json)); ?></textarea>
 			<h2>Зони доставки (JSON)</h2>
-			<p>Координати polygon — пари [широта, довгота].</p>
+			<p>Координати polygon — пари [широта, довгота]. Зручніше оновлювати з карти кур'єрської служби: <a href="<?php echo esc_url(admin_url('admin.php?page=raky-site#raky-zones')); ?>">«Сайт» → «Зони доставки»</a>.</p>
 			<textarea name="zones" rows="16" class="large-text code"><?php echo esc_textarea(wp_json_encode($settings['zones'], $json)); ?></textarea>
 			<?php submit_button('Зберегти', 'primary', 'raky_save'); ?>
 		</form>
@@ -771,4 +771,54 @@ function raky_render_sync_report(array $report, string $title): void {
 		}
 		echo '</ul>';
 	}
+}
+
+/** Кнопка «Синхронізувати» зон доставки (сторінка «Сайт»). */
+add_action('admin_post_raky_zones_sync', static function () {
+	if (! current_user_can('manage_woocommerce')) {
+		wp_die('Недостатньо прав.');
+	}
+	check_admin_referer('raky_zones_sync');
+	$url    = esc_url_raw(trim(wp_unslash((string) ($_POST['zones_map_url'] ?? ''))));
+	$map    = (array) get_option(RAKY_ZONES_MAP, []);
+	update_option(RAKY_ZONES_MAP, ['url' => $url] + $map, false);
+	$result = raky_zones_sync($url);
+	set_transient('raky_zones_msg_' . get_current_user_id(), is_wp_error($result)
+		? ['error', $result->get_error_message()]
+		: ['success', $result], MINUTE_IN_SECONDS);
+	wp_safe_redirect(admin_url('admin.php?page=raky-site#raky-zones'));
+	exit;
+});
+
+/** Блок «Зони доставки» на сторінці «Сайт»: посилання на карту й ручна синхронізація. */
+function raky_render_zones_sync_box(): void {
+	$map     = (array) get_option(RAKY_ZONES_MAP, []);
+	$message = get_transient('raky_zones_msg_' . get_current_user_id());
+	if ($message) {
+		delete_transient('raky_zones_msg_' . get_current_user_id());
+	}
+	$synced = (int) ($map['synced_at'] ?? 0);
+	?>
+	<h2 class="title" id="raky-zones">Зони доставки</h2>
+	<?php if (is_array($message)) : ?>
+		<div class="notice notice-<?php echo esc_attr($message[0]); ?> inline"><p><?php echo esc_html($message[1]); ?></p></div>
+	<?php endif; ?>
+	<p>Зони й ціни доставки беруться з карти кур'єрської служби в Google My Maps. Коли служба змінить карту, натисніть «Синхронізувати»: сайт і застосунок одразу візьмуть нові зони.
+		Ціна кожної зони — з її назви на карті, наприклад «Доставка 140 грн». Карта має бути відкрита для всіх, у кого є посилання.</p>
+	<form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>">
+		<input type="hidden" name="action" value="raky_zones_sync">
+		<?php wp_nonce_field('raky_zones_sync'); ?>
+		<table class="form-table" role="presentation">
+			<tr>
+				<th scope="row"><label for="raky-zones-url">Посилання на карту</label></th>
+				<td>
+					<input id="raky-zones-url" type="url" name="zones_map_url" value="<?php echo esc_attr((string) ($map['url'] ?? '')); ?>" class="large-text" placeholder="https://www.google.com/maps/d/edit?mid=…">
+					<p class="description">Зараз: <?php echo esc_html(raky_zones_summary(raky_get_settings()['zones'])); ?>.
+						<?php echo $synced ? esc_html('Остання синхронізація: ' . wp_date('d.m.Y H:i', $synced) . '.') : 'Ще не синхронізували.'; ?></p>
+				</td>
+			</tr>
+		</table>
+		<?php submit_button('Синхронізувати', 'secondary', 'submit', false); ?>
+	</form>
+	<?php
 }
